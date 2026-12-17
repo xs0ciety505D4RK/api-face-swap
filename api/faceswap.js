@@ -90,7 +90,7 @@ function baseHeaders(extra = {}) {
 }
 
 // ============================================================
-//  REMAKER CALLS
+//  CREATE JOB
 // ============================================================
 async function createJob(imageBuf, faceBuf) {
   const serial = await ensureSerial();
@@ -124,9 +124,16 @@ async function createJob(imageBuf, faceBuf) {
   if (data.code !== 100000 || !data.result?.job_id) {
     throw new Error(`create-job gagal: ${JSON.stringify(data).slice(0, 200)}`);
   }
-  return data.result.job_id;
+  return {
+    jobId: data.result.job_id,
+    targetUrl: data.result.target_image,
+    swapUrl: data.result.swap_image,
+  };
 }
 
+// ============================================================
+//  WAIT FOR RESULT
+// ============================================================
 async function waitForResult(jobId, maxWaitMs = 50000) {
   const start = Date.now();
   let transientFails = 0;
@@ -151,7 +158,7 @@ async function waitForResult(jobId, maxWaitMs = 50000) {
 
       const data = await r.json().catch(() => ({}));
       const urls = data.result?.output_image_url;
-      if (urls?.length) return urls[0];
+      if (urls?.length) return urls;
 
       if ([100002, 300006, 100000, 200007].includes(data.code)) continue;
 
@@ -168,6 +175,28 @@ async function waitForResult(jobId, maxWaitMs = 50000) {
 }
 
 // ============================================================
+//  FETCH OUTPUT AS DATA URL (biar preview langsung jalan)
+// ============================================================
+async function fetchOutputAsDataUrl(url) {
+  try {
+    const r = await fetch(url, {
+      headers: {
+        'user-agent': UA,
+        'referer': 'https://remaker.ai/',
+        'origin': 'https://remaker.ai',
+        'accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+      },
+    });
+    if (!r.ok) return null;
+    const buf = Buffer.from(await r.arrayBuffer());
+    const ct = r.headers.get('content-type') || 'image/png';
+    return `data:${ct};base64,${buf.toString('base64')}`;
+  } catch (_) {
+    return null;
+  }
+}
+
+// ============================================================
 //  QUEUE
 // ============================================================
 let queueChain = Promise.resolve();
@@ -178,7 +207,7 @@ function runExclusive(fn) {
 }
 
 // ============================================================
-//  BUFFER & PROXY HELPERS
+//  BUFFER & PROXY
 // ============================================================
 async function toBuffer(data) {
   if (data == null) throw new Error('Data kosong');
@@ -221,7 +250,7 @@ async function proxyImage(url, res) {
 }
 
 // ============================================================
-//  MULTIPART PARSER (CASE-SENSITIVE BOUNDARY FIX)
+//  MULTIPART PARSER (case-sensitive boundary)
 // ============================================================
 function splitBuffer(buf, delim) {
   const parts = [];
@@ -295,7 +324,6 @@ function parseMultipartBuffer(buf, boundary) {
 //  READ BODY
 // ============================================================
 async function readBody(req) {
-  // PENTING: simpan raw header asli (case-sensitive!) buat boundary
   const ctRaw = String(req.headers['content-type'] || '');
   const ct = ctRaw.toLowerCase();
 
@@ -346,7 +374,6 @@ async function readBody(req) {
     }
 
     if (ct.includes('multipart/form-data')) {
-      // Ambil boundary dari ctRaw (belum di-lowercase) biar case-sensitive
       const m = ctRaw.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
       const boundary = (m && (m[1] || m[2]) || '').trim();
 
@@ -430,12 +457,11 @@ export default async function handler(req, res) {
   const START = Date.now();
 
   try {
-    const { body, files, meta } = await readBody(req);
+    const { body, files } = await readBody(req);
 
     let targetData = pickField(body, TARGET_ALIASES);
     let sourceData = pickField(body, SOURCE_ALIASES);
 
-    // Fallback kalau multipart ngirim file dengan nama lain / urutan file
     if ((!targetData || !sourceData) && files.length > 0) {
       const findFile = (keywords) =>
         files.find((f) => {
@@ -473,15 +499,10 @@ export default async function handler(req, res) {
     }
 
     if (!targetData || !sourceData) {
-      const dbg = `keys=[${Object.keys(body || {}).join(',')}] files=${files.length} boundary=${meta?.boundary || '-'}`;
       return res.status(400).json({
         ok: false,
-        error: `Butuh target + source. ${dbg}`,
-        debug: {
-          meta,
-          receivedKeys: Object.keys(body || {}),
-          files: files.map((f) => ({ name: f.name, filename: f.filename, size: f.size })),
-        },
+        success: false,
+        error: 'Butuh target + source (foto wajah & foto target)',
       });
     }
 
@@ -491,15 +512,19 @@ export default async function handler(req, res) {
     ]);
 
     if (targetBuf.length > 15_000_000 || sourceBuf.length > 15_000_000) {
-      return res.status(400).json({ ok: false, error: 'Gambar max 15 MB' });
+      return res.status(400).json({
+        ok: false,
+        success: false,
+        error: 'Gambar max 15 MB',
+      });
     }
 
     const result = await runExclusive(async () => {
-      let jobId;
+      let job;
       let lastErr;
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-          jobId = await createJob(targetBuf, sourceBuf);
+          job = await createJob(targetBuf, sourceBuf);
           break;
         } catch (e) {
           lastErr = e;
@@ -510,25 +535,43 @@ export default async function handler(req, res) {
           throw e;
         }
       }
-      if (!jobId) throw lastErr || new Error('create-job gagal');
-      const resultUrl = await waitForResult(jobId);
-      return { jobId, resultUrl };
+      if (!job) throw lastErr || new Error('create-job gagal');
+
+      const outputUrls = await waitForResult(job.jobId);
+      const outputDataUrl = await fetchOutputAsDataUrl(outputUrls[0]);
+      return {
+        jobId: job.jobId,
+        outputUrls,
+        outputDataUrl,
+        targetUrl: job.targetUrl,
+        swapUrl: job.swapUrl,
+      };
     });
 
     const host = req.headers['x-forwarded-host'] || req.headers.host;
     const proto = req.headers['x-forwarded-proto'] || 'https';
-    const proxyUrl = `${proto}://${host}/api/faceswap?url=${encodeURIComponent(result.resultUrl)}`;
+    const proxyUrl = `${proto}://${host}/api/faceswap?url=${encodeURIComponent(result.outputUrls[0])}`;
 
     return res.status(200).json({
+      success: true,
       ok: true,
+      data: {
+        jobId: result.jobId,
+        outputUrls: result.outputUrls,
+        outputDataUrl: result.outputDataUrl, // base64 (dipakai frontend buat preview)
+        targetUrl: result.targetUrl,
+        swapUrl: result.swapUrl,
+        elapsedMs: Date.now() - START,
+      },
       jobId: result.jobId,
       resultUrl: proxyUrl,
-      rawUrl: result.resultUrl,
+      rawUrl: result.outputUrls[0],
       elapsedMs: Date.now() - START,
     });
   } catch (e) {
     console.error('[faceswap]', e.message);
     return res.status(500).json({
+      success: false,
       ok: false,
       error: e.message,
       elapsedMs: Date.now() - START,
