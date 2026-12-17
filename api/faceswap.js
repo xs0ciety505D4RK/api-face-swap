@@ -4,11 +4,8 @@ t.me/xs0cietyHUB
 wa.me/9779845668812
 */
 
-export const config = { runtime: 'nodejs', memory: 512, maxDuration: 60 };
+export const config = { runtime: 'nodejs', maxDuration: 60 };
 
-// ============================================================
-//  CONSTANTS
-// ============================================================
 const BASE = 'https://api.remaker.ai';
 const PRODUCT_CODE = '067003';
 const SOURCE = 'ai_face_vary';
@@ -20,7 +17,7 @@ const UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like G
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ============================================================
-//  SERIAL MANAGER (auto-scrape + cache)
+//  SERIAL MANAGER
 // ============================================================
 let serialState = { serial: null, expiresAt: 0, inflight: null };
 
@@ -31,8 +28,6 @@ async function scrapeSerial() {
     });
     if (!r.ok) return null;
     const html = await r.text();
-
-    // Cari 32-hex serial yang bukan default
     const matches = [...html.matchAll(/["']([a-f0-9]{32})["']/g)].map((m) => m[1]);
     for (const m of matches) {
       if (m !== DEFAULT_SERIAL) return m;
@@ -59,7 +54,6 @@ async function ensureSerial(force = false) {
     } catch (e) {
       console.error('[serial] scrape fail:', e.message);
     }
-    // Fallback ke default/env
     serialState.serial = DEFAULT_SERIAL;
     serialState.expiresAt = Date.now() + 5 * 60 * 1000;
     return DEFAULT_SERIAL;
@@ -117,16 +111,10 @@ async function createJob(imageBuf, faceBuf) {
 
   if (r.status === 403 || r.status === 401) {
     invalidateSerial();
-    throw Object.assign(
-      new Error(`Serial invalid (HTTP ${r.status})`),
-      { retryable: true, serialError: true }
-    );
+    throw Object.assign(new Error(`Serial invalid (HTTP ${r.status})`), { retryable: true, serialError: true });
   }
   if (r.status === 503 || r.status === 429) {
-    throw Object.assign(
-      new Error(`Transient HTTP ${r.status}`),
-      { retryable: true }
-    );
+    throw Object.assign(new Error(`Transient HTTP ${r.status}`), { retryable: true });
   }
   if (data.code !== 100000 || !data.result?.job_id) {
     throw new Error(`create-job gagal: ${JSON.stringify(data).slice(0, 200)}`);
@@ -135,16 +123,14 @@ async function createJob(imageBuf, faceBuf) {
 }
 
 // ============================================================
-//  WAIT FOR RESULT (polling)
+//  WAIT FOR RESULT
 // ============================================================
 async function waitForResult(jobId, maxWaitMs = 50000) {
   const start = Date.now();
-  let attempt = 0;
   let transientFails = 0;
 
   while (Date.now() - start < maxWaitMs) {
     await sleep(2500);
-    attempt++;
 
     try {
       const r = await fetch(`${BASE}/api/pai/v3/ai-facevary/appapi/get-job/${jobId}`, {
@@ -165,15 +151,7 @@ async function waitForResult(jobId, maxWaitMs = 50000) {
       const urls = data.result?.output_image_url;
       if (urls?.length) return urls[0];
 
-      // Pending codes (masih proses)
-      if (
-        data.code === 100002 ||
-        data.code === 300006 ||
-        data.code === 100000 ||
-        data.code === 200007
-      ) {
-        continue;
-      }
+      if ([100002, 300006, 100000, 200007].includes(data.code)) continue;
 
       const msg = data.message?.en || data.message || '';
       if (/failed|not found|no face|no human|invalid/i.test(msg)) {
@@ -182,14 +160,13 @@ async function waitForResult(jobId, maxWaitMs = 50000) {
       throw new Error(`Job error (code ${data.code}): ${msg}`);
     } catch (e) {
       if (e.message.startsWith('Job') || e.message.startsWith('get-job')) throw e;
-      // network error → retry sampai timeout
     }
   }
   throw new Error(`Timeout ${maxWaitMs}ms`);
 }
 
 // ============================================================
-//  SERIALIZE QUEUE
+//  QUEUE
 // ============================================================
 let queueChain = Promise.resolve();
 function runExclusive(fn) {
@@ -199,11 +176,11 @@ function runExclusive(fn) {
 }
 
 // ============================================================
-//  HELPERS: buffer + proxy
+//  HELPERS
 // ============================================================
 async function toBuffer(data) {
   if (typeof data !== 'string') throw new Error('Data tidak valid');
-  if (data.startsWith('http')) {
+  if (data.startsWith('http://') || data.startsWith('https://')) {
     const r = await fetch(data);
     if (!r.ok) throw new Error(`Fetch HTTP ${r.status}`);
     return Buffer.from(await r.arrayBuffer());
@@ -212,12 +189,7 @@ async function toBuffer(data) {
 }
 
 async function proxyImage(url, res) {
-  // Validasi host (hanya CDN Remaker + CapCut-related yg diizinkan)
-  const allowed = [
-    'cdn.rmimgs.com',
-    'rmimgs.com',
-    'remaker.ai',
-  ];
+  const allowed = ['cdn.rmimgs.com', 'rmimgs.com', 'remaker.ai'];
   let host;
   try { host = new URL(url).hostname.toLowerCase(); }
   catch { return res.status(400).send('URL invalid'); }
@@ -228,11 +200,7 @@ async function proxyImage(url, res) {
 
   try {
     const r = await fetch(url, {
-      headers: {
-        'user-agent': UA,
-        'referer': 'https://remaker.ai/',
-        'origin': 'https://remaker.ai',
-      },
+      headers: { 'user-agent': UA, 'referer': 'https://remaker.ai/', 'origin': 'https://remaker.ai' },
     });
     if (!r.ok) return res.status(r.status).send('Upstream gagal');
     res.setHeader('content-type', r.headers.get('content-type') || 'image/png');
@@ -244,62 +212,151 @@ async function proxyImage(url, res) {
 }
 
 // ============================================================
+//  BODY PARSER (JSON + form-data + urlencoded)
+// ============================================================
+async function readBody(req) {
+  if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
+    return req.body;
+  }
+  if (typeof req.body === 'string' && req.body.trim()) {
+    try { return JSON.parse(req.body); } catch {}
+  }
+
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+
+  // Kalau ada formData() (Web Request style)
+  if (typeof req.formData === 'function') {
+    try {
+      const fd = await req.formData();
+      const out = {};
+      for (const [k, v] of fd.entries()) {
+        out[k] = v;
+      }
+      return out;
+    } catch {}
+  }
+
+  // Raw stream fallback (Node IncomingMessage)
+  if (typeof req.on === 'function') {
+    const raw = await new Promise((resolve) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => resolve(Buffer.concat(chunks)));
+      req.on('error', () => resolve(Buffer.alloc(0)));
+    });
+
+    if (!raw.length) return {};
+
+    const text = raw.toString('utf8');
+
+    if (ct.includes('application/json')) {
+      try { return JSON.parse(text); } catch { return {}; }
+    }
+
+    if (ct.includes('application/x-www-form-urlencoded')) {
+      const out = {};
+      for (const [k, v] of new URLSearchParams(text).entries()) out[k] = v;
+      return out;
+    }
+
+    // multipart/form-data manual sederhana
+    if (ct.includes('multipart/form-data')) {
+      const m = ct.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
+      const boundary = m && (m[1] || m[2]);
+      if (!boundary) return {};
+      const parts = text.split('--' + boundary);
+      const out = {};
+      for (const part of parts) {
+        const nameMatch = part.match(/name="([^"]+)"/);
+        if (!nameMatch) continue;
+        const name = nameMatch[1];
+        const idx = part.indexOf('\r\n\r\n');
+        if (idx === -1) continue;
+        let val = part.slice(idx + 4);
+        val = val.replace(/\r\n$/, '');
+        out[name] = val;
+      }
+      return out;
+    }
+  }
+
+  return {};
+}
+
+// ============================================================
+//  FIELD EXTRACTOR (case-insensitive, banyak alias)
+// ============================================================
+function pickField(body, aliases) {
+  const map = {};
+  for (const [k, v] of Object.entries(body || {})) {
+    map[k.toLowerCase()] = v;
+  }
+  for (const a of aliases) {
+    const v = map[a.toLowerCase()];
+    if (v !== undefined && v !== null && v !== '') return v;
+  }
+  return null;
+}
+
+// ============================================================
 //  HANDLER
 // ============================================================
 export default async function handler(req, res) {
-
-  
   if (req.method === 'OPTIONS') return res.status(204).end();
 
-  // ============================================================
-  //  GET — health check + proxy mode
-  // ============================================================
+  // GET: health / proxy
   if (req.method === 'GET') {
     const urlParam =
       req.query?.url ||
       new URL(req.url, 'http://x').searchParams.get('url');
 
-    if (urlParam) {
-      return proxyImage(String(urlParam), res);
-    }
+    if (urlParam) return proxyImage(String(urlParam), res);
 
     return res.status(200).json({
       ok: true,
       service: 'faceswap',
-      serial: serialState.serial
-        ? serialState.serial.slice(0, 12) + '...'
-        : null,
-      serialExpiresAt: serialState.expiresAt
-        ? new Date(serialState.expiresAt).toISOString()
-        : null,
+      serial: serialState.serial ? serialState.serial.slice(0, 12) + '...' : null,
+      serialExpiresAt: serialState.expiresAt ? new Date(serialState.expiresAt).toISOString() : null,
       time: new Date().toISOString(),
     });
   }
 
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
 
-  // ============================================================
-  //  POST — face swap
-  // ============================================================
-  const {
-    imageBase64, faceBase64,
-    image_url, face_url,
-    target_url, source_url,
-  } = req.body || {};
-
-  const targetData = imageBase64 || image_url || target_url;
-  const sourceData = faceBase64 || face_url || source_url;
-
-  if (!targetData || !sourceData) {
-    return res.status(400).json({
-      ok: false,
-      error: 'Butuh target (imageBase64/image_url) + source (faceBase64/face_url)',
-    });
-  }
-
   const START = Date.now();
 
   try {
+    const body = await readBody(req);
+
+    // Alias target (foto target)
+    const targetData = pickField(body, [
+      'imageBase64', 'image_base64', 'image_url', 'imageUrl',
+      'target_url', 'targetUrl', 'targetImage', 'target_image',
+      'targetImageBase64', 'target_image_base64', 'target_base64',
+      'target', 'image', 'img1', 'image1',
+      'foto_target', 'fotoTarget', 'photo_target', 'photoTarget',
+      'file_target', 'targetFile',
+    ]);
+
+    // Alias source (foto wajah / sumber)
+    const sourceData = pickField(body, [
+      'faceBase64', 'face_base64', 'face_url', 'faceUrl',
+      'source_url', 'sourceUrl', 'sourceImage', 'source_image',
+      'sourceImageBase64', 'source_image_base64', 'source_base64',
+      'source', 'face', 'img2', 'image2',
+      'foto_wajah', 'fotoWajah', 'foto_sumber', 'fotoSumber',
+      'photo_source', 'photoSource', 'file_source', 'sourceFile',
+    ]);
+
+    if (!targetData || !sourceData) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Butuh target + source (foto wajah & foto target)',
+        receivedKeys: Object.keys(body || {}),
+        contentType: req.headers['content-type'] || null,
+      });
+    }
+
     const [targetBuf, sourceBuf] = await Promise.all([
       toBuffer(targetData),
       toBuffer(sourceData),
@@ -310,7 +367,6 @@ export default async function handler(req, res) {
     }
 
     const result = await runExclusive(async () => {
-      // Create job with retry
       let jobId;
       let lastErr;
       for (let attempt = 1; attempt <= 3; attempt++) {
@@ -320,11 +376,6 @@ export default async function handler(req, res) {
         } catch (e) {
           lastErr = e;
           if (e.retryable && attempt < 3) {
-            if (e.serialError) {
-              console.log(`[retry ${attempt}] serial error, refetching`);
-            } else {
-              console.log(`[retry ${attempt}] transient error`);
-            }
             await sleep(1500 * attempt);
             continue;
           }
@@ -332,13 +383,10 @@ export default async function handler(req, res) {
         }
       }
       if (!jobId) throw lastErr || new Error('create-job gagal');
-
-      // Wait result
       const resultUrl = await waitForResult(jobId);
       return { jobId, resultUrl };
     });
 
-    // Build proxy URL
     const host = req.headers['x-forwarded-host'] || req.headers.host;
     const proto = req.headers['x-forwarded-proto'] || 'https';
     const proxyUrl = `${proto}://${host}/api/faceswap?url=${encodeURIComponent(result.resultUrl)}`;
@@ -358,4 +406,4 @@ export default async function handler(req, res) {
       elapsedMs: Date.now() - START,
     });
   }
-      }
+                }
