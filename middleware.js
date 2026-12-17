@@ -1,6 +1,4 @@
-import { next } from '@vercel/functions';
-
-const ALLOWED_ORIGIN = 'https://xs0cietylabsz.biz.id';
+const ALLOWED_ORIGIN = 'https://ambader.web.id';
 
 export const config = {
   runtime: 'nodejs',
@@ -47,6 +45,5 @@ export default function middleware(request) {
     }
   }
 
-  // ── 4. Lolos ─────────────────────────────────────────
-  return next();
+  // ── 4. Lolos — return undefined (implicit) ───────────
 }
