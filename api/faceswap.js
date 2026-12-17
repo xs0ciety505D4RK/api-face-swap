@@ -4,7 +4,12 @@ t.me/xs0cietyHUB
 wa.me/9779845668812
 */
 
-export const config = { runtime: 'nodejs', maxDuration: 60 };
+export const config = {
+  runtime: 'nodejs',
+  memory: 512,
+  maxDuration: 60,
+  api: { bodyParser: false },
+};
 
 const BASE = 'https://api.remaker.ai';
 const PRODUCT_CODE = '067003';
@@ -48,12 +53,9 @@ async function ensureSerial(force = false) {
       if (scraped) {
         serialState.serial = scraped;
         serialState.expiresAt = Date.now() + 25 * 60 * 1000;
-        console.log(`[serial] scraped: ${scraped.slice(0, 12)}...`);
         return scraped;
       }
-    } catch (e) {
-      console.error('[serial] scrape fail:', e.message);
-    }
+    } catch (_) {}
     serialState.serial = DEFAULT_SERIAL;
     serialState.expiresAt = Date.now() + 5 * 60 * 1000;
     return DEFAULT_SERIAL;
@@ -88,7 +90,7 @@ function baseHeaders(extra = {}) {
 }
 
 // ============================================================
-//  CREATE JOB
+//  REMAKER CALLS
 // ============================================================
 async function createJob(imageBuf, faceBuf) {
   const serial = await ensureSerial();
@@ -111,7 +113,10 @@ async function createJob(imageBuf, faceBuf) {
 
   if (r.status === 403 || r.status === 401) {
     invalidateSerial();
-    throw Object.assign(new Error(`Serial invalid (HTTP ${r.status})`), { retryable: true, serialError: true });
+    throw Object.assign(new Error(`Serial invalid (HTTP ${r.status})`), {
+      retryable: true,
+      serialError: true,
+    });
   }
   if (r.status === 503 || r.status === 429) {
     throw Object.assign(new Error(`Transient HTTP ${r.status}`), { retryable: true });
@@ -122,9 +127,6 @@ async function createJob(imageBuf, faceBuf) {
   return data.result.job_id;
 }
 
-// ============================================================
-//  WAIT FOR RESULT
-// ============================================================
 async function waitForResult(jobId, maxWaitMs = 50000) {
   const start = Date.now();
   let transientFails = 0;
@@ -176,16 +178,23 @@ function runExclusive(fn) {
 }
 
 // ============================================================
-//  HELPERS
+//  BUFFER & PROXY HELPERS
 // ============================================================
 async function toBuffer(data) {
-  if (typeof data !== 'string') throw new Error('Data tidak valid');
-  if (data.startsWith('http://') || data.startsWith('https://')) {
-    const r = await fetch(data);
-    if (!r.ok) throw new Error(`Fetch HTTP ${r.status}`);
-    return Buffer.from(await r.arrayBuffer());
+  if (data == null) throw new Error('Data kosong');
+  if (typeof data === 'string') {
+    if (data.startsWith('http://') || data.startsWith('https://')) {
+      const r = await fetch(data);
+      if (!r.ok) throw new Error(`Fetch HTTP ${r.status}`);
+      return Buffer.from(await r.arrayBuffer());
+    }
+    return Buffer.from(data.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, ''), 'base64');
   }
-  return Buffer.from(data.replace(/^data:image\/\w+;base64,/, ''), 'base64');
+  if (typeof data.arrayBuffer === 'function') {
+    return Buffer.from(await data.arrayBuffer());
+  }
+  if (Buffer.isBuffer(data)) return data;
+  throw new Error('Format data tidak didukung');
 }
 
 async function proxyImage(url, res) {
@@ -212,79 +221,151 @@ async function proxyImage(url, res) {
 }
 
 // ============================================================
-//  BODY PARSER (JSON + form-data + urlencoded)
+//  MULTIPART BUFFER PARSER
+// ============================================================
+function splitBuffer(buf, delim) {
+  const parts = [];
+  let start = 0;
+  while (true) {
+    const idx = buf.indexOf(delim, start);
+    if (idx === -1) {
+      parts.push(buf.slice(start));
+      break;
+    }
+    parts.push(buf.slice(start, idx));
+    start = idx + delim.length;
+  }
+  return parts;
+}
+
+function parseMultipartBuffer(buf, boundary) {
+  const delim = Buffer.from('--' + boundary);
+  const rawParts = splitBuffer(buf, delim);
+  const fields = {};
+  const files = [];
+
+  for (let part of rawParts) {
+    if (part.slice(0, 2).toString() === '\r\n') part = part.slice(2);
+    if (part.slice(0, 2).toString() === '--') continue;
+    if (!part.length) continue;
+
+    const sep = part.indexOf('\r\n\r\n');
+    if (sep === -1) continue;
+
+    const headerStr = part.slice(0, sep).toString('utf8');
+    let bodyBuf = part.slice(sep + 4);
+
+    if (bodyBuf.slice(-2).toString() === '\r\n') {
+      bodyBuf = bodyBuf.slice(0, -2);
+    }
+
+    const nameMatch = headerStr.match(/name="([^"]+)"/i);
+    if (!nameMatch) continue;
+    const name = nameMatch[1];
+
+    const filenameMatch = headerStr.match(/filename="([^"]*)"/i);
+    const ctMatch = headerStr.match(/Content-Type:\s*([^\r\n]+)/i);
+    const mime = ctMatch ? ctMatch[1].trim() : (filenameMatch ? 'application/octet-stream' : 'text/plain');
+
+    const isImage = mime.startsWith('image/') ||
+      (bodyBuf.length > 3 && (
+        (bodyBuf[0] === 0xff && bodyBuf[1] === 0xd8) ||
+        (bodyBuf[0] === 0x89 && bodyBuf[1] === 0x50)
+      ));
+
+    if (filenameMatch || isImage) {
+      const dataUrl = `data:${isImage ? mime : (mime || 'image/jpeg')};base64,${bodyBuf.toString('base64')}`;
+      fields[name] = dataUrl;
+      files.push({
+        name,
+        filename: filenameMatch ? filenameMatch[1] : '',
+        mime,
+        size: bodyBuf.length,
+        dataUrl,
+      });
+    } else {
+      fields[name] = bodyBuf.toString('utf8');
+    }
+  }
+
+  return { fields, files };
+}
+
+// ============================================================
+//  READ BODY (JSON / urlencoded / multipart)
 // ============================================================
 async function readBody(req) {
-  if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
-    return req.body;
-  }
-  if (typeof req.body === 'string' && req.body.trim()) {
-    try { return JSON.parse(req.body); } catch {}
-  }
-
   const ct = String(req.headers['content-type'] || '').toLowerCase();
+  let rawBuf = null;
+  let parsedObj = null;
 
-  // Kalau ada formData() (Web Request style)
-  if (typeof req.formData === 'function') {
-    try {
-      const fd = await req.formData();
-      const out = {};
-      for (const [k, v] of fd.entries()) {
-        out[k] = v;
-      }
-      return out;
-    } catch {}
+  if (Buffer.isBuffer(req.body)) {
+    rawBuf = req.body;
+  } else if (req.body instanceof Uint8Array) {
+    rawBuf = Buffer.from(req.body);
+  } else if (typeof req.body === 'string') {
+    rawBuf = Buffer.from(req.body, 'utf8');
+  } else if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
+    const keys = Object.keys(req.body);
+    if (keys.length > 0 && keys.every((k) => /^\d+$/.test(k))) {
+      rawBuf = Buffer.from(Object.values(req.body));
+    } else if (keys.length > 0) {
+      parsedObj = req.body;
+    }
   }
 
-  // Raw stream fallback (Node IncomingMessage)
-  if (typeof req.on === 'function') {
-    const raw = await new Promise((resolve) => {
+  if (!rawBuf && !parsedObj && typeof req.on === 'function') {
+    rawBuf = await new Promise((resolve) => {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => resolve(Buffer.concat(chunks)));
       req.on('error', () => resolve(Buffer.alloc(0)));
     });
+  }
 
-    if (!raw.length) return {};
+  if (parsedObj) {
+    return { body: parsedObj, files: [], meta: { source: 'req.body-object', contentType: ct } };
+  }
 
-    const text = raw.toString('utf8');
-
+  if (rawBuf && rawBuf.length) {
     if (ct.includes('application/json')) {
-      try { return JSON.parse(text); } catch { return {}; }
+      try {
+        return { body: JSON.parse(rawBuf.toString('utf8')), files: [], meta: { source: 'raw-json' } };
+      } catch {
+        return { body: {}, files: [], meta: { source: 'raw-json-invalid' } };
+      }
     }
 
     if (ct.includes('application/x-www-form-urlencoded')) {
-      const out = {};
-      for (const [k, v] of new URLSearchParams(text).entries()) out[k] = v;
-      return out;
+      const obj = {};
+      for (const [k, v] of new URLSearchParams(rawBuf.toString('utf8')).entries()) obj[k] = v;
+      return { body: obj, files: [], meta: { source: 'raw-urlencoded' } };
     }
 
-    // multipart/form-data manual sederhana
     if (ct.includes('multipart/form-data')) {
       const m = ct.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
       const boundary = m && (m[1] || m[2]);
-      if (!boundary) return {};
-      const parts = text.split('--' + boundary);
-      const out = {};
-      for (const part of parts) {
-        const nameMatch = part.match(/name="([^"]+)"/);
-        if (!nameMatch) continue;
-        const name = nameMatch[1];
-        const idx = part.indexOf('\r\n\r\n');
-        if (idx === -1) continue;
-        let val = part.slice(idx + 4);
-        val = val.replace(/\r\n$/, '');
-        out[name] = val;
+      if (boundary) {
+        const { fields, files } = parseMultipartBuffer(rawBuf, boundary);
+        return {
+          body: fields,
+          files,
+          meta: { source: 'multipart-buffer', boundary, rawLen: rawBuf.length, keys: Object.keys(fields) },
+        };
       }
-      return out;
+    }
+
+    const s = rawBuf.toString('utf8').trim();
+    if (s.startsWith('{') || s.startsWith('[')) {
+      try { return { body: JSON.parse(s), files: [], meta: { source: 'guess-json' } }; } catch {}
     }
   }
 
-  return {};
+  return { body: {}, files: [], meta: { source: 'empty', contentType: ct } };
 }
 
 // ============================================================
-//  FIELD EXTRACTOR (case-insensitive, banyak alias)
+//  FIELD MATCHER
 // ============================================================
 function pickField(body, aliases) {
   const map = {};
@@ -298,13 +379,31 @@ function pickField(body, aliases) {
   return null;
 }
 
+const TARGET_ALIASES = [
+  'imageBase64', 'image_base64', 'image_url', 'imageUrl',
+  'target_url', 'targetUrl', 'targetImage', 'target_image',
+  'targetImageBase64', 'target_image_base64', 'target_base64',
+  'target', 'image', 'img2', 'image2', 'foto_target', 'fotoTarget',
+  'photo_target', 'photoTarget', 'targetFile', 'file_target',
+  'foto2', 'file2', 'gambar2',
+];
+
+const SOURCE_ALIASES = [
+  'faceBase64', 'face_base64', 'face_url', 'faceUrl',
+  'source_url', 'sourceUrl', 'sourceImage', 'source_image',
+  'sourceImageBase64', 'source_image_base64', 'source_base64',
+  'source', 'face', 'img1', 'image1', 'foto_wajah', 'fotoWajah',
+  'foto_sumber', 'fotoSumber', 'photo_source', 'photoSource',
+  'sourceFile', 'file_source', 'wajah', 'sumber',
+  'foto1', 'file1', 'gambar1',
+];
+
 // ============================================================
 //  HANDLER
 // ============================================================
 export default async function handler(req, res) {
   if (req.method === 'OPTIONS') return res.status(204).end();
 
-  // GET: health / proxy
   if (req.method === 'GET') {
     const urlParam =
       req.query?.url ||
@@ -326,34 +425,56 @@ export default async function handler(req, res) {
   const START = Date.now();
 
   try {
-    const body = await readBody(req);
+    const { body, files, meta } = await readBody(req);
 
-    // Alias target (foto target)
-    const targetData = pickField(body, [
-      'imageBase64', 'image_base64', 'image_url', 'imageUrl',
-      'target_url', 'targetUrl', 'targetImage', 'target_image',
-      'targetImageBase64', 'target_image_base64', 'target_base64',
-      'target', 'image', 'img1', 'image1',
-      'foto_target', 'fotoTarget', 'photo_target', 'photoTarget',
-      'file_target', 'targetFile',
-    ]);
+    let targetData = pickField(body, TARGET_ALIASES);
+    let sourceData = pickField(body, SOURCE_ALIASES);
 
-    // Alias source (foto wajah / sumber)
-    const sourceData = pickField(body, [
-      'faceBase64', 'face_base64', 'face_url', 'faceUrl',
-      'source_url', 'sourceUrl', 'sourceImage', 'source_image',
-      'sourceImageBase64', 'source_image_base64', 'source_base64',
-      'source', 'face', 'img2', 'image2',
-      'foto_wajah', 'fotoWajah', 'foto_sumber', 'fotoSumber',
-      'photo_source', 'photoSource', 'file_source', 'sourceFile',
-    ]);
+    // Fallback kalau multipart ngirim file dengan nama aneh
+    if ((!targetData || !sourceData) && files.length > 0) {
+      const findFile = (keywords) =>
+        files.find((f) => {
+          const hay = `${f.name} ${f.filename}`.toLowerCase();
+          return keywords.some((k) => hay.includes(k));
+        });
+
+      const sourceKeywords = ['wajah', 'face', 'source', 'sumber', 'swap', 'img1', 'foto1', 'file1'];
+      const targetKeywords = ['target', 'img2', 'foto2', 'file2', 'gambar2'];
+
+      if (!sourceData) {
+        const f = findFile(sourceKeywords);
+        if (f) sourceData = f.dataUrl;
+      }
+      if (!targetData) {
+        const f = findFile(targetKeywords);
+        if (f) targetData = f.dataUrl;
+      }
+
+      // Kalau masih belum ketemu dan ada minimal 2 file:
+      // UI: 1. FOTO WAJAH (SUMBER), 2. FOTO TARGET
+      if (files.length >= 2) {
+        if (!sourceData && !targetData) {
+          sourceData = files[0].dataUrl;
+          targetData = files[1].dataUrl;
+        } else if (!sourceData) {
+          const other = files.find((f) => f.dataUrl !== targetData);
+          if (other) sourceData = other.dataUrl;
+        } else if (!targetData) {
+          const other = files.find((f) => f.dataUrl !== sourceData);
+          if (other) targetData = other.dataUrl;
+        }
+      } else if (files.length === 1) {
+        if (!sourceData && targetData) sourceData = files[0].dataUrl;
+        else if (!targetData && sourceData) targetData = files[0].dataUrl;
+      }
+    }
 
     if (!targetData || !sourceData) {
+      const dbg = `keys=[${Object.keys(body || {}).join(',')}] files=${files.length} ct=${req.headers['content-type'] || 'none'} src=${meta?.source}`;
       return res.status(400).json({
         ok: false,
-        error: 'Butuh target + source (foto wajah & foto target)',
-        receivedKeys: Object.keys(body || {}),
-        contentType: req.headers['content-type'] || null,
+        error: `Butuh target + source. ${dbg}`,
+        debug: { meta, receivedKeys: Object.keys(body || {}), files: files.map(f => ({ name: f.name, filename: f.filename, size: f.size })) },
       });
     }
 
@@ -406,4 +527,4 @@ export default async function handler(req, res) {
       elapsedMs: Date.now() - START,
     });
   }
-                }
+                                                                  }
