@@ -221,7 +221,7 @@ async function proxyImage(url, res) {
 }
 
 // ============================================================
-//  MULTIPART BUFFER PARSER
+//  MULTIPART PARSER (CASE-SENSITIVE BOUNDARY FIX)
 // ============================================================
 function splitBuffer(buf, delim) {
   const parts = [];
@@ -267,7 +267,7 @@ function parseMultipartBuffer(buf, boundary) {
     const ctMatch = headerStr.match(/Content-Type:\s*([^\r\n]+)/i);
     const mime = ctMatch ? ctMatch[1].trim() : (filenameMatch ? 'application/octet-stream' : 'text/plain');
 
-    const isImage = mime.startsWith('image/') ||
+    const isImage = mime.toLowerCase().startsWith('image/') ||
       (bodyBuf.length > 3 && (
         (bodyBuf[0] === 0xff && bodyBuf[1] === 0xd8) ||
         (bodyBuf[0] === 0x89 && bodyBuf[1] === 0x50)
@@ -292,10 +292,13 @@ function parseMultipartBuffer(buf, boundary) {
 }
 
 // ============================================================
-//  READ BODY (JSON / urlencoded / multipart)
+//  READ BODY
 // ============================================================
 async function readBody(req) {
-  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  // PENTING: simpan raw header asli (case-sensitive!) buat boundary
+  const ctRaw = String(req.headers['content-type'] || '');
+  const ct = ctRaw.toLowerCase();
+
   let rawBuf = null;
   let parsedObj = null;
 
@@ -324,7 +327,7 @@ async function readBody(req) {
   }
 
   if (parsedObj) {
-    return { body: parsedObj, files: [], meta: { source: 'req.body-object', contentType: ct } };
+    return { body: parsedObj, files: [], meta: { source: 'req.body-object' } };
   }
 
   if (rawBuf && rawBuf.length) {
@@ -343,14 +346,16 @@ async function readBody(req) {
     }
 
     if (ct.includes('multipart/form-data')) {
-      const m = ct.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
-      const boundary = m && (m[1] || m[2]);
+      // Ambil boundary dari ctRaw (belum di-lowercase) biar case-sensitive
+      const m = ctRaw.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
+      const boundary = (m && (m[1] || m[2]) || '').trim();
+
       if (boundary) {
         const { fields, files } = parseMultipartBuffer(rawBuf, boundary);
         return {
           body: fields,
           files,
-          meta: { source: 'multipart-buffer', boundary, rawLen: rawBuf.length, keys: Object.keys(fields) },
+          meta: { source: 'multipart-buffer', boundary, rawLen: rawBuf.length },
         };
       }
     }
@@ -361,7 +366,7 @@ async function readBody(req) {
     }
   }
 
-  return { body: {}, files: [], meta: { source: 'empty', contentType: ct } };
+  return { body: {}, files: [], meta: { source: 'empty' } };
 }
 
 // ============================================================
@@ -430,7 +435,7 @@ export default async function handler(req, res) {
     let targetData = pickField(body, TARGET_ALIASES);
     let sourceData = pickField(body, SOURCE_ALIASES);
 
-    // Fallback kalau multipart ngirim file dengan nama aneh
+    // Fallback kalau multipart ngirim file dengan nama lain / urutan file
     if ((!targetData || !sourceData) && files.length > 0) {
       const findFile = (keywords) =>
         files.find((f) => {
@@ -450,8 +455,6 @@ export default async function handler(req, res) {
         if (f) targetData = f.dataUrl;
       }
 
-      // Kalau masih belum ketemu dan ada minimal 2 file:
-      // UI: 1. FOTO WAJAH (SUMBER), 2. FOTO TARGET
       if (files.length >= 2) {
         if (!sourceData && !targetData) {
           sourceData = files[0].dataUrl;
@@ -470,11 +473,15 @@ export default async function handler(req, res) {
     }
 
     if (!targetData || !sourceData) {
-      const dbg = `keys=[${Object.keys(body || {}).join(',')}] files=${files.length} ct=${req.headers['content-type'] || 'none'} src=${meta?.source}`;
+      const dbg = `keys=[${Object.keys(body || {}).join(',')}] files=${files.length} boundary=${meta?.boundary || '-'}`;
       return res.status(400).json({
         ok: false,
         error: `Butuh target + source. ${dbg}`,
-        debug: { meta, receivedKeys: Object.keys(body || {}), files: files.map(f => ({ name: f.name, filename: f.filename, size: f.size })) },
+        debug: {
+          meta,
+          receivedKeys: Object.keys(body || {}),
+          files: files.map((f) => ({ name: f.name, filename: f.filename, size: f.size })),
+        },
       });
     }
 
@@ -527,4 +534,4 @@ export default async function handler(req, res) {
       elapsedMs: Date.now() - START,
     });
   }
-                                                                  }
+  }
