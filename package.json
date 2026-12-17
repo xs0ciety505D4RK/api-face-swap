@@ -1,10 +1,9 @@
 {
-  "name": "api-xs0ciety505",
-  "version": "4.0.0",
-  "private": true,
+  "name": "remaker-secure",
+  "version": "3.0.0",
   "type": "module",
   "engines": {
-    "node": "26.x"
+    "node": "22.x"
   },
   "dependencies": {
     "@vercel/functions": "^1.6.0"
